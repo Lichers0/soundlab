@@ -17,6 +17,10 @@ gem "solid_cache"
 gem "solid_queue"
 gem "solid_cable"
 
+# LLM integration
+gem "ruby-openai"
+gem "dotenv-rails"
+
 gem "bootsnap", require: false
 gem "kamal", require: false
 gem "thruster", require: false
