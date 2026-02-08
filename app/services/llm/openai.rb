@@ -6,14 +6,19 @@ module Llm
       @client = OpenAI::Client.new(access_token: ENV.fetch("OPENAI_API_KEY"))
     end
 
-    def chat(system_prompt, user_text)
+    def chat_stream(system_prompt, user_text, &block)
       messages = []
       messages << { role: "system", content: system_prompt } if system_prompt.present?
       messages << { role: "user", content: user_text }
 
-      response = @client.chat(parameters: { model: MODEL, messages: messages })
-
-      response.dig("choices", 0, "message", "content")
+      @client.chat(parameters: {
+        model: MODEL,
+        messages: messages,
+        stream: proc { |chunk|
+          token = chunk.dig("choices", 0, "delta", "content")
+          block.call(token) if token.present?
+        }
+      })
     end
   end
 end

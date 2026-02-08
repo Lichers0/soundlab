@@ -5,12 +5,12 @@ class ProcessUtterance
     "openai" => Llm::Openai
   }.freeze
 
-  def self.call(text)
-    new.call(text)
+  def self.call_stream(text, &block)
+    new.call_stream(text, &block)
   end
 
-  def call(text)
-    provider.chat(system_prompt, text)
+  def call_stream(text, &block)
+    provider.chat_stream(system_prompt, text, &block)
   end
 
   private

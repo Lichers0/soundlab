@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback } from "react"
 
-const WS_URL = "ws://localhost:4444/ws"
+const WS_URL = "ws://localhost:4444/ws?mode=conversation&tts=true"
 
 function ConnectionIndicator({ status }) {
   const config = {
@@ -16,6 +16,16 @@ function ConnectionIndicator({ status }) {
       <span className={`inline-block w-3 h-3 rounded-full ${color}`} />
       <span className="text-sm text-zinc-400">{label}</span>
     </div>
+  )
+}
+
+function SpeakerIcon() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
+      <path d="M13.5 4.06c0-1.336-1.616-2.005-2.56-1.06l-4.5 4.5H4.508c-1.141 0-2.318.664-2.66 1.905A9.76 9.76 0 0 0 1.5 12c0 .898.121 1.768.35 2.595.341 1.24 1.518 1.905 2.659 1.905h1.93l4.5 4.5c.945.945 2.561.276 2.561-1.06V4.06Z" />
+      <path d="M18.584 5.106a.75.75 0 0 1 1.06 0c3.808 3.807 3.808 9.98 0 13.788a.75.75 0 0 1-1.06-1.06 8.25 8.25 0 0 0 0-11.668.75.75 0 0 1 0-1.06Z" />
+      <path d="M15.932 7.757a.75.75 0 0 1 1.061 0 6 6 0 0 1 0 8.486.75.75 0 0 1-1.06-1.061 4.5 4.5 0 0 0 0-6.364.75.75 0 0 1 0-1.06Z" />
+    </svg>
   )
 }
 
@@ -53,13 +63,40 @@ export default function MicTest() {
   const [interimText, setInterimText] = useState("")
   const [recording, setRecording] = useState(false)
   const [connStatus, setConnStatus] = useState("disconnected")
+  const [waiting, setWaiting] = useState(false)
+  const [playing, setPlaying] = useState(false)
   const [error, setError] = useState(null)
 
   const wsRef = useRef(null)
   const mediaRecorderRef = useRef(null)
   const streamRef = useRef(null)
+  const audioChunksRef = useRef([])
 
-  const displayText = [...lines, ...(interimText ? [interimText] : [])].join("\n")
+  const displayText = [
+    ...lines,
+    ...(interimText ? [interimText] : []),
+    ...(waiting ? ["..."] : []),
+  ].join("\n")
+
+  const playAudio = useCallback((chunks) => {
+    if (chunks.length === 0) return
+
+    const blob = new Blob(chunks, { type: "audio/ogg; codecs=opus" })
+    const url = URL.createObjectURL(blob)
+    const audio = new Audio(url)
+
+    audio.onplay = () => setPlaying(true)
+    audio.onended = () => {
+      setPlaying(false)
+      URL.revokeObjectURL(url)
+    }
+    audio.onerror = () => {
+      setPlaying(false)
+      URL.revokeObjectURL(url)
+    }
+
+    audio.play().catch(() => setPlaying(false))
+  }, [])
 
   const stop = useCallback(() => {
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
@@ -80,6 +117,8 @@ export default function MicTest() {
     setRecording(false)
     setConnStatus("disconnected")
     setInterimText("")
+    setWaiting(false)
+    audioChunksRef.current = []
   }, [])
 
   const start = useCallback(async () => {
@@ -97,6 +136,7 @@ export default function MicTest() {
     setConnStatus("connecting")
 
     const ws = new WebSocket(WS_URL)
+    ws.binaryType = "arraybuffer"
     wsRef.current = ws
 
     ws.onopen = () => {
@@ -116,6 +156,12 @@ export default function MicTest() {
     }
 
     ws.onmessage = (e) => {
+      // Binary message = audio chunk
+      if (e.data instanceof ArrayBuffer) {
+        audioChunksRef.current.push(e.data)
+        return
+      }
+
       try {
         const msg = JSON.parse(e.data)
 
@@ -126,7 +172,19 @@ export default function MicTest() {
           } else {
             setInterimText(msg.text)
           }
+        } else if (msg.type === "utterance_complete") {
+          setInterimText("")
+          setWaiting(true)
+        } else if (msg.type === "response_text") {
+          setWaiting(false)
+          setLines((prev) => [...prev, `→ ${msg.text}`])
+        } else if (msg.type === "response_end") {
+          // Play collected audio
+          const chunks = audioChunksRef.current
+          audioChunksRef.current = []
+          playAudio(chunks)
         } else if (msg.type === "error") {
+          setWaiting(false)
           setError(msg.message)
           stop()
         }
@@ -143,7 +201,7 @@ export default function MicTest() {
     ws.onclose = () => {
       if (recording) stop()
     }
-  }, [stop, recording])
+  }, [stop, recording, playAudio])
 
   const toggle = useCallback(() => {
     if (recording) {
@@ -158,7 +216,14 @@ export default function MicTest() {
       <div className="w-full max-w-2xl flex flex-col gap-6">
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-bold text-white">Mic Test</h1>
-          <ConnectionIndicator status={connStatus} />
+          <div className="flex items-center gap-3">
+            {playing && (
+              <span className="text-green-400 animate-pulse" title="Playing audio">
+                <SpeakerIcon />
+              </span>
+            )}
+            <ConnectionIndicator status={connStatus} />
+          </div>
         </div>
 
         <textarea
