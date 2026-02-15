@@ -66,11 +66,17 @@ export default function MicTest() {
   const [waiting, setWaiting] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [error, setError] = useState(null)
+  const [dbg, setDbg] = useState({ noise: 0, now: 0 })
 
   const wsRef = useRef(null)
   const mediaRecorderRef = useRef(null)
   const streamRef = useRef(null)
   const audioChunksRef = useRef([])
+  const audioElRef = useRef(null)
+  const audioCtxRef = useRef(null)
+  const analyserRef = useRef(null)
+  const vadRef = useRef(null)
+  const ambientNoiseRef = useRef(0)
 
   const displayText = [
     ...lines,
@@ -78,27 +84,94 @@ export default function MicTest() {
     ...(waiting ? ["..."] : []),
   ].join("\n")
 
+  // Compute RMS volume from an AnalyserNode
+  const getRMS = useCallback((analyser) => {
+    if (!analyser) return 0
+    const buf = new Uint8Array(analyser.fftSize)
+    analyser.getByteTimeDomainData(buf)
+    let sum = 0
+    for (let i = 0; i < buf.length; i++) {
+      const v = (buf[i] - 128) / 128
+      sum += v * v
+    }
+    return Math.sqrt(sum / buf.length)
+  }, [])
+
+  const stopVAD = useCallback(() => {
+    if (vadRef.current) {
+      cancelAnimationFrame(vadRef.current)
+      vadRef.current = null
+    }
+  }, [])
+
+  // Stop current TTS playback and clear buffered audio chunks
+  const stopPlayback = useCallback(() => {
+    stopVAD()
+    if (audioElRef.current) {
+      audioElRef.current.pause()
+      audioElRef.current = null
+      setPlaying(false)
+    }
+    audioChunksRef.current = []
+    setDbg((prev) => ({ ...prev, now: 0 }))
+  }, [stopVAD])
+
   const playAudio = useCallback((chunks) => {
     if (chunks.length === 0) return
+
+    // Stop any previous playback
+    stopPlayback()
 
     const blob = new Blob(chunks, { type: "audio/ogg; codecs=opus" })
     const url = URL.createObjectURL(blob)
     const audio = new Audio(url)
 
-    audio.onplay = () => setPlaying(true)
-    audio.onended = () => {
+    const cleanup = () => {
+      stopVAD()
+      audioElRef.current = null
       setPlaying(false)
       URL.revokeObjectURL(url)
-    }
-    audio.onerror = () => {
-      setPlaying(false)
-      URL.revokeObjectURL(url)
+      setDbg((prev) => ({ ...prev, now: 0 }))
     }
 
-    audio.play().catch(() => setPlaying(false))
-  }, [])
+    audio.onplay = () => {
+      setPlaying(true)
+
+      // Barge-in: stop playback when peak RMS exceeds noise × 2 × 1.2
+      const ambient = ambientNoiseRef.current
+      const bargeInThreshold = ambient * 2 * 1.2
+      let peak = 0
+
+      const monitor = () => {
+        if (!audioElRef.current) return
+
+        const rms = getRMS(analyserRef.current)
+        if (rms > peak) peak = rms
+        setDbg((prev) => ({ ...prev, now: peak }))
+
+        if (ambient > 0 && peak > bargeInThreshold) {
+          stopPlayback()
+          return
+        }
+
+        vadRef.current = requestAnimationFrame(monitor)
+      }
+
+      vadRef.current = requestAnimationFrame(monitor)
+    }
+    audio.onended = cleanup
+    audio.onerror = cleanup
+
+    audioElRef.current = audio
+    audio.play().catch(() => {
+      audioElRef.current = null
+      setPlaying(false)
+    })
+  }, [getRMS, stopVAD, stopPlayback])
 
   const stop = useCallback(() => {
+    stopPlayback()
+
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
       mediaRecorderRef.current.stop()
     }
@@ -107,6 +180,12 @@ export default function MicTest() {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop())
       streamRef.current = null
+    }
+
+    if (audioCtxRef.current) {
+      audioCtxRef.current.close()
+      audioCtxRef.current = null
+      analyserRef.current = null
     }
 
     if (wsRef.current) {
@@ -118,20 +197,50 @@ export default function MicTest() {
     setConnStatus("disconnected")
     setInterimText("")
     setWaiting(false)
-    audioChunksRef.current = []
-  }, [])
+  }, [stopPlayback])
 
   const start = useCallback(async () => {
     setError(null)
 
     let stream
     try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
     } catch (err) {
       setError("Microphone access denied")
       return
     }
     streamRef.current = stream
+
+    // Setup analyser for barge-in detection
+    try {
+      const audioCtx = new AudioContext()
+      audioCtxRef.current = audioCtx
+
+      const source = audioCtx.createMediaStreamSource(stream)
+      const analyser = audioCtx.createAnalyser()
+      analyser.fftSize = 512
+      source.connect(analyser)
+      analyserRef.current = analyser
+
+      // Calibrate ambient noise (~1 second)
+      const samples = []
+      const calibrate = () => {
+        samples.push(getRMS(analyser))
+
+        if (samples.length < 60) {
+          requestAnimationFrame(calibrate)
+        } else {
+          const avg = samples.reduce((a, b) => a + b, 0) / samples.length
+          ambientNoiseRef.current = avg
+          setDbg({ noise: avg, now: 0 })
+        }
+      }
+      requestAnimationFrame(calibrate)
+    } catch {
+      // VAD unavailable — barge-in won't work, but recording still works
+    }
 
     setConnStatus("connecting")
 
@@ -237,8 +346,15 @@ export default function MicTest() {
           <p className="text-red-400 text-sm text-center">❗ {error}</p>
         )}
 
-        <div className="flex justify-center">
+        <div className="flex flex-col items-center gap-3">
           <MicButton active={recording} onClick={toggle} />
+          <div className="text-xs text-zinc-500 font-mono">
+            <div className="flex gap-3">
+              <span>Noise: {dbg.noise.toFixed(4)}</span>
+              <span>Now: {dbg.now.toFixed(4)}</span>
+              <span className="text-zinc-600">(barge-in: {(dbg.noise * 2 * 1.2).toFixed(4)})</span>
+            </div>
+          </div>
         </div>
       </div>
     </div>
